@@ -1,0 +1,25 @@
+# ===== Keil 构建产物 =====
+**/OBJ/
+**/keil/*.map
+**/keil/*.uvguix.*
+**/keil/*.uvoptx
+**/keil/*.scvd
+
+# ===== 编译中间文件 =====
+*.o
+*.d
+*.hex
+*.lnp
+*.htm
+*.dep
+*.iex
+*.crf
+*.axf
+*.lst
+
+# ===== 本地 AI 工具配置 =====
+.claude/
+.embeddedskills/
+
+# ===== IDE 个人配置 =====
+*.uvguix.*

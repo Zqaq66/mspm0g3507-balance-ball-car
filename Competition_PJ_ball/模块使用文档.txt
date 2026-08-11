@@ -1,0 +1,592 @@
+================================================================================
+  Competition_PJ 外设模块使用文档
+  最后更新: 2026-07-31
+================================================================================
+
+本文档涵盖两个独立模块:
+  模块A — K230 视觉模块 (Camera UART)  钢球追踪数据接收
+  模块B — Emm_V5 步进电机驱动 (Stepper_Motor UART)  闭环步进电机控制
+
+================================================================================
+  模块A: K230 视觉模块 (Camera UART)
+================================================================================
+
+一、硬件说明
+----
+
+外设: UART0 (SysConfig 中名称为 "CAMERA")
+引脚: PA1 = RX (接收), PA0 = TX (发送, 实际不用于发送)
+波特率: 115200
+数据位: 8, 停止位: 1, 校验位: 无, 流控: 无
+时钟源: BUSCLK (80 MHz)
+连接方式: K230 TX → MCU PA1 (RX), 交叉连接, 3.3V TTL 电平
+中断优先级: NVIC 3 (低于 TIMG0=0, Track=1, IMU=2)
+
+源文件:
+  BSP/Camera/camera_uart.h   公共接口头文件
+  BSP/Camera/camera_uart.c   驱动实现 (环形缓冲 + 帧解析 + ISR)
+  BSP/Camera/camera_test.h   测试模块头文件
+  BSP/Camera/camera_test.c   LCD 测试显示
+
+协议文档: C:\Users\zhou\Desktop\26电赛H题\K230\CV\uart_protocol.md
+
+二、通信协议
+----
+
+K230 视觉模块以二进制帧格式向 MCU 发送钢球追踪数据。
+
+帧格式 (固定 9 字节, 小端字节序):
+
+  Byte 0:   0xAA            帧头第1字节 (固定值)
+  Byte 1:   0x55            帧头第2字节 (固定值)
+  Byte 2~3: x (int16 LE)   X 坐标, 范围 0~319, 左小右大
+  Byte 4~5: y (int16 LE)   Y 坐标, 范围 0~239, 上小下大
+  Byte 6~7: offset_mm (int16 LE)  偏离目标线距离, 单位 mm
+  Byte 8:   checksum        校验值, XOR of Byte 2~7
+
+校验计算: checksum = Byte2 ^ Byte3 ^ Byte4 ^ Byte5 ^ Byte6 ^ Byte7
+
+丢失帧: 当钢球丢失时, x = 0xFFFF (-1), y = 0, offset_mm = 0
+        数据: AA 55 FF FF 00 00 00 00 00
+
+正常帧示例 (HEX):
+  AA 55 A0 00 53 00 00 00 F3     x=160, y=83, offset_mm=0    对准目标线
+  AA 55 98 00 55 00 F3 FF 3B     x=152, y=85, offset_mm=-13  偏左约 1.3cm
+  AA 55 A1 00 52 00 0D 00 F9     x=161, y=82, offset_mm=13   偏右约 1.3cm
+
+发送频率: ~20~60 Hz (取决于 K230 的 UART_SEND_INTERVAL 配置)
+
+坐标系示意:
+  CV 坐标系 320x240
+  (0,0) ────────────────────── (319,0)
+  │   左边(x=0)        右边(x=319)
+  │         offset_mm < 0 (偏左)
+  │         目标线 x=160
+  │         offset_mm > 0 (偏右)
+  │
+  (0,239) ──────────────────── (319,239)
+
+三、数据结构
+----
+
+camera_ball_data_t  解码后的钢球追踪数据
+
+  成员:
+    int16_t  x           X 坐标 (0~319), 值为 -1 (0xFFFF) 表示球丢失
+    int16_t  y           Y 坐标 (0~239)
+    int16_t  offset_mm   偏离目标线距离, 单位毫米 (mm)
+                          负值 = 球在目标线左侧
+                          正值 = 球在目标线右侧
+                          零   = 对准
+                          范围约 ±125 mm (±12.5 cm)
+    uint8_t  is_valid    1 = 已收到至少一帧有效数据 (包括丢失帧)
+                         0 = 尚未收到任何帧
+
+四、API 说明
+----
+
+4.1 初始化
+
+  void Camera_Init(void)
+
+  功能: 使能 UART0 的 NVIC 中断, 配置 RX 上拉, 禁用 TX 中断
+  前提: 必须先调用 SYSCFG_DL_init() (由 SysConfig 自动生成)
+  调用位置: main.c 的 System_Init() 中, 调用一次
+  示例:
+    void System_Init(void)
+    {
+        SYSCFG_DL_init();
+        // ...其他初始化...
+        Camera_Init();   // 放在 IMU_Init() 之后
+    }
+
+4.2 数据轮询
+
+  void Camera_Process(void)
+
+  功能: 从环形缓冲区消费字节, 运行帧解析状态机
+        搜索帧头 0xAA 0x55, 收齐 6 字节数据, XOR 校验, 解析后更新内部缓存
+  调用位置: APP_Task_10ms() 中, 每 10ms 调用一次 (100 Hz)
+        调用频率远高于 K230 发送频率 (最高 60 Hz), 不会积压
+  注意: 函数内部有 static 状态机, 断帧后可自动重新同步到帧头
+  示例:
+    void APP_Task_10ms(void)
+    {
+        Camera_Process();   // 放在 switch 之前, 确保所有模式都运行
+        switch (app_mode) { ... }
+    }
+
+4.3 读取数据
+
+  int Camera_GetBallData(camera_ball_data_t *out)
+
+  功能: 读取最新一帧解析成功的钢球数据 (非阻塞, 返回缓存副本)
+  参数: out  用户提供的 camera_ball_data_t 结构体指针 (不能为 NULL)
+  返回: 0 = 成功, -1 = 尚未收到任何有效帧
+  示例:
+    camera_ball_data_t ball;
+    if (Camera_GetBallData(&ball) == 0) {
+        if (ball.x == -1) {
+            // 球丢失 → 进入安全模式, 停止电机或保持当前位置
+            motor_stop();
+        } else {
+            // 球正常 → 用 offset_mm 做 PID 控制, 目标: offset_mm → 0
+            float error = (float)ball.offset_mm;
+            float output = pid_compute(error);
+            motor_set(output);
+        }
+    } else {
+        // 尚未收到任何帧 → 等待或使用默认安全策略
+    }
+
+4.4 快速判断
+
+  int Camera_IsBallDetected(void)
+
+  功能: 快速判断球是否在视野中 (不关心具体坐标时使用)
+  返回: 1 = 球在视野中, 0 = 球丢失或尚未收到数据
+  等价于: (Camera_GetBallData 成功 且 x != 0xFFFF)
+  示例:
+    if (Camera_IsBallDetected()) {
+        // 球在视野中, 正常控制
+    } else {
+        // 球丢失, 安全模式
+    }
+
+4.5 调试 API
+
+  uint32_t Camera_GetRxByteCount(void)
+  功能: 获取 ISR 累计接收的原始字节总数
+  用途: 判断是否有数据流入, 诊断通信问题
+  返回: 自启动以来的 RX 字节计数
+
+  uint16_t Camera_DumpRawBytes(uint8_t *buf, uint16_t max_len)
+  功能: 抓取最近收到的 64 字节原始数据快照 (环形)
+  参数: buf     输出缓冲区
+        max_len 期望拷贝的字节数
+  返回: 实际拷贝的字节数
+  用途: 在 LCD 或串口输出 HEX, 诊断帧格式问题
+
+五、集成步骤
+----
+
+1. 确保 SysConfig 中已配置 "CAMERA" UART (UART0, PA1=RX, PA0=TX, 115200)
+2. 在 main.c 顶部添加:
+     #include "camera_uart.h"
+3. 在 System_Init() 中添加:
+     Camera_Init();
+4. 在 APP_Task_10ms() 开头添加:
+     Camera_Process();
+5. 在需要读取球数据的控制逻辑中调用:
+     Camera_GetBallData(&ball) 或 Camera_IsBallDetected()
+6. 在 Keil 工程中添加编译文件: camera_uart.c
+
+六、测试模块
+----
+
+camera_test.h / camera_test.c 提供了 LCD 显示测试功能。
+
+  void Camera_Test_Run(void)
+
+  功能: 每 100ms 在 LCD 上显示收到的 K230 数据
+  调用位置: APP_Task_100ms() 中
+  LCD 显示内容 (使用 y=48 起的区域):
+    行0: 标题 "CAM TEST RX:"
+    行1: 累计 RX 字节数 "RX: XXXXX B"
+    行2: 球坐标 "X: XXX  Y: XXX"
+    行3: 偏离距离 "OFF: +XXXX mm"
+    行4: 追踪状态 "STAT: TRACKING" / "STAT: LOST" / "STAT: NO DATA"
+    行5: 累计有效帧数 "FRM: XXXXX"
+
+  启用方法:
+    #include "camera_test.h"
+    在 APP_Task_100ms() 中调用 Camera_Test_Run();
+  测试完毕后注释掉该行即可关闭显示。
+
+七、注意事项
+----
+
+1. Camera_Process() 必须在 APP_Task_10ms() 中调用 (100 Hz), 不要放在
+   APP_Task_20ms() 中, 否则 60 Hz 输入时可能丢帧。
+
+2. 环形缓冲区 128 字节, 最坏情况下 (60 Hz 输入 + 10 ms 消费周期) 每次消费
+   前积累约 5~6 字节, 远小于缓冲区容量, 不会溢出。
+
+3. 帧解析状态机支持断帧自动重同步: 收到无效数据后, 下一个 0xAA 0x55 序列
+   会被识别为新帧头, 中间数据丢弃。
+
+4. 未连接 K230 时: Camera_GetBallData() 始终返回 -1,
+   Camera_IsBallDetected() 始终返回 0, 不影响其他模块运行。
+
+5. 不要在同一帧内多次调用 Camera_GetBallData(), 因为数据可能在两次调用间
+   被 ISR 更新。如果需要多个字段, 一次调用获取完整结构体副本。
+
+
+================================================================================
+  模块B: Emm_V5 步进电机驱动 (Stepper_Motor UART)
+================================================================================
+
+一、硬件说明
+----
+
+外设: UART3 (SysConfig 中名称为 "Stepper_Motor")
+引脚: PA13 = RX (接收), PA14 = TX (发送)
+波特率: 115200
+数据位: 8, 停止位: 1, 校验位: 无, 流控: 无
+时钟源: BUSCLK (80 MHz)
+连接方式: MCU PA14 (TX) → 电机驱动器 RX
+         MCU PA13 (RX) ← 电机驱动器 TX
+         3.3V TTL 电平交叉连接
+
+源文件:
+  BSP/Stepper/emm_v5.h         电机协议层 (Emm_V5.0 闭环步进伺服)
+  BSP/Stepper/emm_v5.c         命令构建 + 发送函数
+  BSP/Stepper/stepper_uart.h   串口驱动层 (中断 + FIFO + 收发)
+  BSP/Stepper/stepper_uart.c   UART3 驱动实现
+  BSP/Stepper/stepper_fifo.h   FIFO 队列 (128 字节环形缓冲)
+  BSP/Stepper/stepper_fifo.c   FIFO 实现
+  BSP/Stepper/stepper_test.h   测试模块头文件
+  BSP/Stepper/stepper_test.c   LCD 测试显示
+
+原作者: ZHANGDATOU (Emm_V5.0 闭环步进驱动)
+移植自: D:\TI_Keil\M0_SDK\mspm0_sdk_2_02_00_05\1\
+
+二、通信协议概述
+----
+
+Emm_V5 协议采用 主机(MSPM0)主动发送命令 → 从机(电机驱动器)回传应答 的
+一问一答模式。每条命令由 地址 + 命令码 + 参数 + 校验字节(0x6B) 组成。
+
+命令帧格式 (可变长度):
+  Byte 0:         电机地址 (默认 1, 范围 1~255, 0 为广播)
+  Byte 1~N-2:    命令码 + 参数字节 (具体长度视命令而定)
+  Byte N-1:       校验字节 (固定 0x6B, 求和校验的低 8 位)
+
+发送方式: 阻塞轮询 TX (DL_UART_isBusy 等待 TX 空闲 → DL_UART_Main_transmitData)
+接收方式: UART3 RX 中断 → FIFO 入队 → 主循环调用 stepper_uart_getCmd() 出队
+
+三、电机地址
+----
+
+默认地址: 1
+广播地址: 0 (所有在线电机都会执行, 但不会回传应答)
+修改地址后需使用新地址通信, 可通过 PC 调参软件查询当前地址。
+
+四、FIFO 接收流程
+----
+
+1. UART3 RX 中断触发 → ISR (Stepper_Motor_INST_IRQHandler) 读一字节
+   → fifo_enQueue() 推入 128 字节环形缓冲
+2. 主循环发送命令后 → delay_ms(10) 等待应答 → stepper_uart_getCmd()
+   一次性取出 FIFO 中所有字节到 rxCmd[], 字节数记录在 rxCount
+3. 主循环读取 rxCmd[] / rxCount 获取应答数据
+
+关键全局变量:
+  extern __IO uint8_t rxCmd[128];    // 回传数据缓冲区
+  extern __IO uint8_t rxCount;       // 回传字节数
+
+使用模式 (参照例程 empty.c):
+  Emm_V5_XXX(addr, ...);     // 发送命令
+  delay_ms(10);              // 等待应答
+  stepper_uart_getCmd();     // 取出应答到 rxCmd / rxCount
+
+五、API 分类说明
+----
+
+5.1 初始化
+
+  void Stepper_Init(void)
+
+  功能: 使能 UART3 的 NVIC 中断 (清挂起 + 使能)
+  前提: 必须先调用 SYSCFG_DL_init()
+  调用位置: main.c 的 System_Init() 中, 调用一次
+
+5.2 电机基本操作
+
+  void Emm_V5_En_Control(uint8_t addr, bool state, bool snF)
+  功能: 使能/关闭电机
+  参数:
+    addr   电机地址
+    state  true = 使能 (电机上电锁轴), false = 关闭 (电机自由)
+    snF    false = 立即执行, true = 等待同步信号后执行
+
+  void Emm_V5_Stop_Now(uint8_t addr, bool snF)
+  功能: 立即停止当前运动 (急停)
+  参数:
+    addr   电机地址
+    snF    false = 立即执行
+
+  void Emm_V5_Synchronous_motion(uint8_t addr)
+  功能: 发送同步运动信号 (配合 snF=true 的命令使用)
+
+5.3 速度模式控制
+
+  void Emm_V5_Vel_Control(uint8_t addr, uint8_t dir, uint16_t vel,
+                          uint8_t acc, bool snF)
+  功能: 速度模式, 电机以指定速度持续旋转
+  参数:
+    addr   电机地址
+    dir    方向: 0 = CW (顺时针), 非0 = CCW (逆时针)
+    vel    速度, 单位 RPM (转/分钟), 范围 0~5000
+    acc    加速度, 范围 0~255, 0 = 直接启动 (无缓加速)
+    snF    false = 立即执行
+  示例:
+    Emm_V5_Vel_Control(1, 0, 500, 0, false);
+    // 地址1的电机以 500 RPM 顺时针旋转, 直接启动
+
+5.4 位置模式控制 (最常用)
+
+  void Emm_V5_Pos_Control(uint8_t addr, uint8_t dir, uint16_t vel,
+                          uint8_t acc, uint32_t clk, uint8_t raF, bool snF)
+  功能: 位置模式, 控制电机转动指定脉冲数
+  参数:
+    addr   电机地址
+    dir    方向: 0 = CW, 非0 = CCW
+    vel    速度, 单位 RPM, 范围 0~5000
+    acc    加速度, 范围 0~255, 0 = 直接启动
+    clk    脉冲数, 默认 16 细分下 3200 脉冲 = 1 圈
+           (不同细分值对应的每圈脉冲数不同, 需查电机配置)
+    raF    位置参考模式:
+           0 = 相对上一次目标位置运动 (常用)
+           1 = 绝对位置模式
+           2 = 相对当前实际位置运动
+    snF    false = 立即执行
+  示例:
+    Emm_V5_Pos_Control(1, 0, 1000, 0, 3200, 0, false);
+    // 地址1的电机以 1000 RPM 顺时针转 1 圈 (3200 脉冲)
+
+  void Emm_V5_QPos_Control(uint8_t addr, int32_t clk)
+  功能: 快速位置模式 (需先调用 Emm_V5_Set_QPos_Params 设置速度等参数)
+  参数:
+    addr   电机地址
+    clk    脉冲数, 正数 = CW, 负数 = CCW
+           (例如 +3200 为顺时针 1 圈, -3200 为逆时针 1 圈)
+
+  void Emm_V5_Set_QPos_Params(uint8_t addr, uint16_t vel, uint8_t acc,
+                              uint8_t raF, bool snF)
+  功能: 设置快速位置模式的运动参数 (配合 QPos_Control 使用)
+
+5.5 读取系统参数 (只读, 不需要使能即可使用)
+
+  void Emm_V5_Read_Sys_Params(uint8_t addr, SysParams_t s)
+  功能: 查询电机某个系统参数, 结果在 rxCmd 中
+  参数 s 的可选值及含义:
+
+    S_VBUS  (5)  总线电压
+    S_CBUS  (6)  总线电流
+    S_CPHA  (7)  电机相位
+    S_ENCO  (8)  编码器原始值
+    S_CLKC  (9)  实时脉冲计数
+    S_ENCL  (10) 编码器校准后的线值
+    S_CLKI  (11) 输入脉冲计数
+    S_TPOS  (12) 目标位置
+    S_SPOS  (13) 实时设定目标位置
+    S_VEL   (14) 实时转速 (RPM)
+    S_CPOS  (15) 实时位置 (脉冲数)
+    S_PERR  (16) 位置误差
+    S_VBAT  (17) 线圈/电池电压 (仅 Y42 型号)
+    S_TEMP  (18) 实时温度 (仅 Y42 型号)
+    S_FLAG  (19) 电机状态标志位
+    S_OFLAG (20) 原点状态标志位
+    S_OAF   (21) 电机状态 + 原点状态 (仅 Y42 型号)
+    S_PIN   (22) 引脚状态 (仅 Y42 型号)
+
+  使用示例:
+    // 读取实时位置
+    Emm_V5_Read_Sys_Params(1, S_CPOS);
+    delay_ms(10);
+    stepper_uart_getCmd();
+    // rxCmd 中包含回传的位置数据
+
+    // 读取实时转速
+    Emm_V5_Read_Sys_Params(1, S_VEL);
+    delay_ms(10);
+    stepper_uart_getCmd();
+
+5.6 定时回传系统参数 (Y42 型号)
+
+  void Emm_V5_Auto_Return_Sys_Params_Timed(uint8_t addr, SysParams_t s,
+                                           uint16_t time_ms)
+  功能: 让电机以 time_ms 为周期自动上报指定系统参数
+  停止自动上报: 发送任意其他命令即可中止
+
+5.7 校准
+
+  void Emm_V5_Trig_Encoder_Cal(uint8_t addr)
+  功能: 触发编码器校准 (电机必须处于使能状态)
+  注意: 校准完成后通信可能短暂中断, 属正常现象
+
+5.8 复位/设置
+
+  void Emm_V5_Reset_Motor(uint8_t addr)
+  功能: 复位电机 (Y42 型号)
+
+  void Emm_V5_Reset_CurPos_To_Zero(uint8_t addr)
+  功能: 将当前位置设为零点
+
+  void Emm_V5_Reset_Clog_Pro(uint8_t addr)
+  功能: 清除堵转保护
+
+  void Emm_V5_Restore_Motor(uint8_t addr)
+  功能: 恢复出厂设置
+
+5.9 参数读写 (需谨慎使用, 修改后可能影响电机行为)
+
+  void Emm_V5_Modify_Motor_ID(uint8_t addr, bool svF, uint8_t id)
+  修改电机通讯地址, svF=true 时保存到 Flash
+
+  void Emm_V5_Modify_MicroStep(uint8_t addr, bool svF, uint8_t mstep)
+  修改细分值
+
+  void Emm_V5_Read_PID_Params(uint8_t addr)
+  读取当前 PID 参数
+
+  void Emm_V5_Modify_PID_Params(uint8_t addr, bool svF, uint32_t kp,
+                                uint32_t ki, uint32_t kd)
+  修改 PID 参数, svF=true 时保存到 Flash
+
+  void Emm_V5_Modify_Motor_Dir(uint8_t addr, bool svF, bool dir)
+  修改电机运动方向
+
+  void Emm_V5_Modify_Ctrl_Mode(uint8_t addr, bool svF, bool ctrl_mode)
+  切换开环/闭环模式, ctrl_mode: 0=开环, 1=闭环 FOC
+
+  void Emm_V5_Read_Motor_Conf_Params(uint8_t addr)
+  读取全部电机配置参数
+
+  void Emm_V5_Read_System_State_Params(uint8_t addr)
+  读取全部系统状态参数
+
+5.10 批量命令 (多命令排队)
+
+  以 MMCL_ 为前缀的函数 (如 Emm_V5_MMCL_Pos_Control) 将命令追加到
+  内部队列 MMCL_cmd[] 中, 然后调用 Emm_V5_Multi_Motor_Cmd(addr)
+  一次性发送全部排队命令。适用于需要多条命令同步执行的场景。
+
+  示例:
+    // 排队: 使能电机1 → 位置控制 → 同步启动
+    Emm_V5_MMCL_En_Control(1, true, true);
+    Emm_V5_MMCL_Pos_Control(1, 0, 1000, 0, 3200, 0, false);
+    Emm_V5_Multi_Motor_Cmd(1);   // 一次性发送
+
+六、典型控制流程
+----
+
+6.1 基础流程 (上电 → 使能 → 运动 → 停止)
+
+  // 1. 使能电机
+  Emm_V5_En_Control(1, true, false);
+  delay_ms(10);
+  stepper_uart_getCmd();
+
+  // 2. 位置模式: CW 转 1 圈
+  Emm_V5_Pos_Control(1, 0, 1000, 0, 3200, 0, false);
+  delay_ms(10);
+  stepper_uart_getCmd();
+
+  // 3. 等待运动完成 (读取位置误差判断)
+  // ... (根据实际需求延时或轮询 S_PERR)
+
+  // 4. 失能电机
+  Emm_V5_En_Control(1, false, false);
+  delay_ms(10);
+  stepper_uart_getCmd();
+
+6.2 闭环位置控制 (结合传感器反馈)
+
+  // 读取当前位置
+  Emm_V5_Read_Sys_Params(1, S_CPOS);
+  delay_ms(10);
+  stepper_uart_getCmd();
+  // 从 rxCmd 解析当前位置
+  int32_t current_pos = (rxCmd[3]<<24) | (rxCmd[4]<<16)
+                      | (rxCmd[5]<<8) | rxCmd[6];
+
+  // 计算误差, 发送位置修正
+  int32_t target = current_pos + correction;
+  Emm_V5_Pos_Control(1, (correction >= 0) ? 0 : 1, 500, 0,
+                     (correction >= 0) ? correction : -correction, 0, false);
+
+6.3 结合 K230 视觉模块的闭环控制 (钢球追踪)
+
+  camera_ball_data_t ball;
+  if (Camera_GetBallData(&ball) == 0 && ball.x != -1) {
+      // 球在视野中, 用 offset_mm 计算电机修正量
+      // offset_mm < 0: 球偏左, 需要电机向某方向转动补偿
+      // offset_mm > 0: 球偏右, 反向补偿
+      int32_t correction = ball.offset_mm * PULSE_PER_MM;  // 需标定系数
+      Emm_V5_QPos_Control(1, -correction);
+      delay_ms(10);
+      stepper_uart_getCmd();
+  } else {
+      // 球丢失 → 停止或保持
+      Emm_V5_Stop_Now(1, false);
+  }
+
+七、注意事项
+----
+
+1. 发送命令后必须 delay_ms(10) 等待电机应答, 否则 stepper_uart_getCmd()
+   可能取不到完整数据。
+
+2. stepper_uart_getCmd() 会一次性清空 FIFO。如果之前有未取走的旧数据,
+   会混入本次应答中。确保每次发送命令后都调用 getCmd() 取走应答。
+
+3. 电机地址默认为 1, 如果使用 PC 软件修改过地址, 需用新地址通信。使用
+   广播地址 0 可以给所有在线电机发命令, 但不会有回传。
+
+4. 校验字节固定为 0x6B, 由协议层自动添加, 用户无需关心。
+
+5. 批量命令 (MMCL_ 系列) 使用全局数组 MMCL_cmd[512] 和计数器 MMCL_count,
+   注意调用顺序: 先排队 → 最后 Multi_Motor_Cmd 发送。
+
+6. 不要频繁发送参数读写命令 (如每 10ms 一次), 建议至少间隔 50~100ms。
+
+7. 电机校准时需要使能状态, 校准完成后通信可能短暂中断, 之后恢复正常。
+
+8. 电源必须足够: 步进电机启动电流较大, 供电不足会导致电机抖动或丢步。
+
+八、测试模块
+----
+
+stepper_test.h / stepper_test.c 提供了 LCD 显示测试功能。
+
+  void Stepper_Test_Run(void)
+
+  功能: 每 3 秒自动切换阶段, 测试电机通信和控制
+  调用位置: APP_Task_100ms() 中
+  LCD 显示内容 (使用 y=32 起的区域):
+    行0: 当前阶段 "STP:0 IDLE" / "STP:1 RD VBUS" / "STP:2 POS CW"
+    行1: 回传字节数 "RX:X B"
+    行2: 通信结果 "OK XX XX XX XX" / "NO REPLY" / "MOVE OK"
+    行3: 分隔线
+
+  测试流程:
+    阶段0 (3秒) — 空闲, 不发送
+    阶段1 (3秒) — 读取总线电压 (测试通信是否正常)
+    阶段2 (3秒) — 位置模式顺时针转 1 圈 (测试电机是否转动)
+
+  启用方法:
+    #include "stepper_test.h"
+    在 APP_Task_100ms() 中调用 Stepper_Test_Run();
+
+九、文件依赖关系
+----
+
+  main.c
+    ├── camera_uart.h    → BSP/Camera/camera_uart.c
+    ├── camera_test.h    → BSP/Camera/camera_test.c → camera_uart.h
+    ├── emm_v5.h         → BSP/Stepper/emm_v5.c
+    │     └── stepper_uart.h → BSP/Stepper/stepper_uart.c
+    │           └── stepper_fifo.h → BSP/Stepper/stepper_fifo.c
+    └── stepper_test.h   → BSP/Stepper/stepper_test.c → emm_v5.h
+
+  所有模块均依赖:
+    ti_msp_dl_config.h  (SysConfig 自动生成, 提供引脚/外设宏定义)
+    BSP/delay.h         (delay_ms)
+    BSP/lcd.h           (仅测试模块使用)
+    BSP/timer.h         (仅测试模块使用, Get_Time)
+
+================================================================================
+  文档结束
+================================================================================
